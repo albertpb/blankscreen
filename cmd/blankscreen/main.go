@@ -5,9 +5,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
-	"time"
 	"unsafe"
 
 	"github.com/zzl/go-win32api/v2/win32"
@@ -15,18 +15,26 @@ import (
 
 type Config struct {
 	HotKey struct {
-		Key         string   `json:"key"`
-		Modifiers   []string `json:"modifiers"`
+		Key       string   `json:"key"`
+		Modifiers []string `json:"modifiers"`
 	} `json:"hotkey"`
 	Monitor struct {
-		Name     string `json:"name"`
-		Width    int32  `json:"width"`
-		Height   int32  `json:"height"`
+		Name   string `json:"name"`
+		Width  int32  `json:"width"`
+		Height int32  `json:"height"`
 	} `json:"monitor"`
 }
 
 var isBlankScreenActive bool = false
 var hwndMain win32.HWND
+
+var fadeAlpha int32
+var fadeDirection int32 // +5 fading in, -5 fading out
+const fadeTimerID = 1
+
+func init() {
+	runtime.LockOSThread()
+}
 
 func main() {
 	config, err := loadConfig()
@@ -45,7 +53,8 @@ func main() {
 	wc.LpszClassName = className
 	wc.HInstance = hInstance
 	wc.LpfnWndProc = syscall.NewCallback(WndProc)
-	wc.HbrBackground = win32.GetStockObject(win32.BLACK_BRUSH)
+	hbrBackground := win32.GetStockObject(win32.BLACK_BRUSH)
+	wc.HbrBackground = hbrBackground
 	wc.HCursor, _ = win32.LoadCursor(0, win32.IDC_ARROW)
 
 	_, _ = win32.RegisterClassEx(&wc)
@@ -127,20 +136,20 @@ func loadConfig() (*Config, error) {
 func getDefaultConfig() *Config {
 	return &Config{
 		HotKey: struct {
-			Key         string   `json:"key"`
-			Modifiers   []string `json:"modifiers"`
+			Key       string   `json:"key"`
+			Modifiers []string `json:"modifiers"`
 		}{
-			Key:         "F",
-			Modifiers:   []string{"Control", "Alt"},
+			Key:       "F",
+			Modifiers: []string{"Control", "Alt"},
 		},
 		Monitor: struct {
-			Name     string `json:"name"`
-			Width    int32  `json:"width"`
-			Height   int32  `json:"height"`
+			Name   string `json:"name"`
+			Width  int32  `json:"width"`
+			Height int32  `json:"height"`
 		}{
-			Name:     "",
-			Width:    0,
-			Height:   0,
+			Name:   "",
+			Width:  0,
+			Height: 0,
 		},
 	}
 }
@@ -214,17 +223,17 @@ func findMonitorByResolution(width int32, height int32) win32.RECT {
 }
 
 func getMonitorInfo() []struct {
-	Name     string
-	Rect     win32.RECT
-	Width    int32
-	Height   int32
+	Name       string
+	Rect       win32.RECT
+	Width      int32
+	Height     int32
 	IsPortrait bool
 } {
 	var infos []struct {
-		Name     string
-		Rect     win32.RECT
-		Width    int32
-		Height   int32
+		Name       string
+		Rect       win32.RECT
+		Width      int32
+		Height     int32
 		IsPortrait bool
 	}
 
@@ -239,16 +248,16 @@ func getMonitorInfo() []struct {
 		}
 
 		infos = append(infos, struct {
-			Name     string
-			Rect     win32.RECT
-			Width    int32
-			Height   int32
+			Name       string
+			Rect       win32.RECT
+			Width      int32
+			Height     int32
 			IsPortrait bool
 		}{
-			Name:     name,
-			Rect:     *prect,
-			Width:    width,
-			Height:   height,
+			Name:       name,
+			Rect:       *prect,
+			Width:      width,
+			Height:     height,
 			IsPortrait: isPortrait,
 		})
 		return 1
@@ -379,59 +388,56 @@ func WndProc(hwnd win32.HWND, msg uint32, wParam, lParam uintptr) uintptr {
 		win32.UnregisterHotKey(hwnd, 0)
 		win32.PostQuitMessage(0)
 		return 0
-	case win32.WM_PAINT:
-		if isBlankScreenActive {
-			fillBlack(hwnd)
-		}
+
 	case win32.WM_COMMAND:
 		wParamLow := uint16(wParam)
 		if wParamLow == 1002 {
 			closeApp()
 		}
+		return 0
+
 	case win32.WM_USER + 1:
-		lParamUint := uint32(lParam)
-		switch lParamUint {
-		case win32.WM_LBUTTONUP:
-			toggleBlankScreen(hwnd)
-		case win32.WM_RBUTTONUP:
+		mouseMsg := uint32(lParam)
+		if mouseMsg == win32.WM_RBUTTONUP || mouseMsg == win32.WM_CONTEXTMENU {
 			showTrayMenu()
 		}
+		return 0
+	case win32.WM_TIMER:
+		fadeAlpha += fadeDirection
+		if fadeAlpha >= 255 {
+			fadeAlpha = 255
+			win32.SetLayeredWindowAttributes(hwnd, 0x000000, uint8(fadeAlpha), win32.LWA_ALPHA)
+			win32.KillTimer(hwnd, fadeTimerID)
+		} else if fadeAlpha <= 0 {
+			fadeAlpha = 0
+			win32.SetLayeredWindowAttributes(hwnd, 0x000000, 0, win32.LWA_ALPHA)
+			win32.KillTimer(hwnd, fadeTimerID)
+			win32.ShowWindow(hwnd, win32.SW_HIDE)
+		} else {
+			win32.SetLayeredWindowAttributes(hwnd, 0x000000, uint8(fadeAlpha), win32.LWA_ALPHA)
+		}
+		return 0
 	}
 	return win32.DefWindowProc(hwnd, msg, wParam, lParam)
 }
 
 func toggleBlankScreen(hwnd win32.HWND) {
 	isBlankScreenActive = !isBlankScreenActive
-
 	if isBlankScreenActive {
-		go animateFadeIn(hwnd)
+		var rect win32.RECT
+		allInfos := getMonitorInfo()
+		if len(allInfos) > 0 {
+			rect = allInfos[0].Rect
+		}
+		win32.SetWindowPos(hwnd, win32.HWND_TOPMOST, int32(rect.Left), int32(rect.Top),
+			int32(rect.Right-rect.Left), int32(rect.Bottom-rect.Top), win32.SWP_SHOWWINDOW)
+		fadeAlpha = 0
+		fadeDirection = 5
+		win32.SetLayeredWindowAttributes(hwnd, 0x000000, 0, win32.LWA_ALPHA)
 	} else {
-		go animateFadeOut(hwnd)
+		fadeDirection = -5
 	}
-}
-
-func animateFadeIn(hwnd win32.HWND) {
-	updateAlpha(0)
-	win32.ShowWindow(hwnd, win32.SW_SHOWMAXIMIZED)
-
-	for alpha := uint8(0); alpha < 255; alpha += 5 {
-		time.Sleep(10 * time.Millisecond)
-		updateAlpha(alpha)
-	}
-}
-
-func animateFadeOut(hwnd win32.HWND) {
-	for alpha := uint8(255); alpha > 0; alpha -= 5 {
-		time.Sleep(10 * time.Millisecond)
-		updateAlpha(alpha)
-	}
-	time.Sleep(10 * time.Millisecond)
-	updateAlpha(0)
-	win32.ShowWindow(hwnd, win32.SW_HIDE)
-}
-
-func updateAlpha(alpha uint8) {
-	win32.SetLayeredWindowAttributes(hwndMain, 0x000000, alpha, win32.LWA_ALPHA)
+	win32.SetTimer(hwnd, fadeTimerID, 10, 0)
 }
 
 func fillBlack(hwnd win32.HWND) {
@@ -448,9 +454,10 @@ func fillBlack(hwnd win32.HWND) {
 	if brush == 0 {
 		return
 	}
-	defer win32.DeleteObject(win32.HGDIOBJ(brush))
 
 	win32.FillRect(hdc, &rect, brush)
+
+	win32.DeleteObject(win32.HGDIOBJ(brush))
 }
 
 func showTrayMenu() {
@@ -473,6 +480,7 @@ func showTrayMenu() {
 	win32.GetCursorPos(&pt)
 	win32.SetForegroundWindow(hwndMain)
 	win32.TrackPopupMenu(hMenu, win32.TPM_RIGHTBUTTON, int32(pt.X), int32(pt.Y), 0, hwndMain, nil)
+	win32.PostMessage(hwndMain, win32.WM_NULL, 0, 0) // required per MSDN so the menu closes correctly
 }
 
 func closeApp() {
