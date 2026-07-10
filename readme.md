@@ -10,6 +10,10 @@ A Windows application to blank OLED monitors and protect them from burn-in.
 - **Smooth fade effects**: Fade in/out animations when toggling
 - **Multi-monitor support**: Select specific monitor to blank
 
+## Compile
+
+go build -ldflags="-H windowsgui" -o blankscreen.exe ./cmd/blankscreen
+
 ## Usage
 
 1. Run `blankscreen.exe`

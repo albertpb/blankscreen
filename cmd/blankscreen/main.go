@@ -316,7 +316,8 @@ func getKeyCode(key string) (uint32, error) {
 	case "F12":
 		return uint32(win32.VK_F12), nil
 	case "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M",
-		"N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z":
+		"N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z",
+		"0", "1", "2", "3", "4", "5", "6", "7", "8", "9":
 		runeValue := []rune(key)[0]
 		vk := win32.VkKeyScan(uint16(runeValue))
 		return uint32(vk & 0xFF), nil
