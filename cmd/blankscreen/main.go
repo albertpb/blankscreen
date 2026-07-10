@@ -13,9 +13,6 @@ import (
 	"github.com/zzl/go-win32api/v2/win32"
 )
 
-var isBlankScreenActive bool = false
-var hwndMain win32.HWND
-
 type Config struct {
 	HotKey struct {
 		Key         string   `json:"key"`
@@ -28,10 +25,12 @@ type Config struct {
 	} `json:"monitor"`
 }
 
+var isBlankScreenActive bool = false
+var hwndMain win32.HWND
+
 func main() {
 	config, err := loadConfig()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Warning: Failed to load config: %v\n", err)
 		config = getDefaultConfig()
 	}
 
@@ -54,7 +53,6 @@ func main() {
 	var monRect win32.RECT
 	if config.Monitor.Width > 0 && config.Monitor.Height > 0 {
 		monRect = findMonitorByResolution(config.Monitor.Width, config.Monitor.Height)
-		fmt.Printf("Selected monitor by resolution: %dx%d\n", config.Monitor.Width, config.Monitor.Height)
 	} else if config.Monitor.Name != "" {
 		allInfos := getMonitorInfo()
 		for _, info := range allInfos {
@@ -64,7 +62,6 @@ func main() {
 			}
 		}
 		if monRect.Right == 0 && monRect.Left == 0 {
-			fmt.Printf("Monitor name '%s' not found, using first monitor\n", config.Monitor.Name)
 			allInfos := getMonitorInfo()
 			if len(allInfos) > 0 {
 				monRect = allInfos[0].Rect
@@ -72,14 +69,6 @@ func main() {
 		}
 	} else {
 		allInfos := getMonitorInfo()
-		fmt.Printf("Found %d monitor(s)\n", len(allInfos))
-		for i, info := range allInfos {
-			orientation := "landscape"
-			if info.IsPortrait {
-				orientation = "portrait"
-			}
-			fmt.Printf("Monitor %d: Resolution=%dx%d (%s), Left=%d, Top=%d\n", i+1, info.Width, info.Height, orientation, info.Rect.Left, info.Rect.Top)
-		}
 		if len(allInfos) > 0 {
 			monRect = allInfos[0].Rect
 		}
@@ -105,6 +94,7 @@ func main() {
 	}
 
 	registerHotKey(hwndMain, config)
+	createTrayIcon(hInstance)
 
 	var msg win32.MSG
 
@@ -275,16 +265,6 @@ func getMonitorInfo() []struct {
 	return infos
 }
 
-func clampMonitor(monitor int, max int) int {
-	if monitor < 0 {
-		return 0
-	}
-	if monitor >= max {
-		return max - 1
-	}
-	return monitor
-}
-
 func registerHotKey(hwnd win32.HWND, config *Config) {
 	vk, err := getKeyCode(config.HotKey.Key)
 	if err != nil {
@@ -353,18 +333,68 @@ func parseModifiers(mods []string) win32.HOT_KEY_MODIFIERS {
 	return result
 }
 
+func createTrayIcon(hInstance win32.HINSTANCE) {
+	var nid win32.NOTIFYICONDATA
+	nid.CbSize = uint32(unsafe.Sizeof(nid))
+	nid.HWnd = hwndMain
+	nid.UID = 1
+	nid.UFlags = win32.NIF_MESSAGE | win32.NIF_ICON | win32.NIF_TIP
+	nid.UCallbackMessage = win32.WM_USER + 1
+
+	exePath, _ := os.Executable()
+	exeDir := filepath.Dir(exePath)
+	iconPath := filepath.Join(exeDir, "icon.ico")
+	iconUTF16, err := syscall.UTF16FromString(iconPath)
+	var hIcon win32.HICON
+	if err == nil && len(iconUTF16) > 0 {
+		hIcon, _ = win32.LoadImage(0, &iconUTF16[0], win32.IMAGE_ICON, 0, 0, win32.LR_LOADFROMFILE|win32.LR_DEFAULTSIZE)
+		if hIcon == 0 {
+			hIconPtr, _ := syscall.UTF16PtrFromString("IDI_APPLICATION")
+			hIcon, _ = win32.LoadIcon(hInstance, hIconPtr)
+		}
+	} else {
+		hIconPtr, _ := syscall.UTF16PtrFromString("IDI_APPLICATION")
+		hIcon, _ = win32.LoadIcon(hInstance, hIconPtr)
+	}
+	nid.HIcon = hIcon
+
+	tooltip := "Blank Screen"
+	tooltipUTF16, _ := syscall.UTF16FromString(tooltip)
+	copy(nid.SzTip[:], tooltipUTF16)
+
+	win32.Shell_NotifyIcon(win32.NOTIFY_ICON_MESSAGE(win32.NIM_ADD), &nid)
+}
+
 func WndProc(hwnd win32.HWND, msg uint32, wParam, lParam uintptr) uintptr {
 	switch msg {
 	case win32.WM_HOTKEY:
 		toggleBlankScreen(hwnd)
 		return 0
 	case win32.WM_DESTROY:
+		var nidDelete win32.NOTIFYICONDATA
+		nidDelete.CbSize = uint32(unsafe.Sizeof(nidDelete))
+		nidDelete.UID = 1
+		nidDelete.HWnd = hwndMain
+		win32.Shell_NotifyIcon(win32.NOTIFY_ICON_MESSAGE(win32.NIM_DELETE), &nidDelete)
 		win32.UnregisterHotKey(hwnd, 0)
 		win32.PostQuitMessage(0)
 		return 0
 	case win32.WM_PAINT:
 		if isBlankScreenActive {
 			fillBlack(hwnd)
+		}
+	case win32.WM_COMMAND:
+		wParamLow := uint16(wParam)
+		if wParamLow == 1002 {
+			closeApp()
+		}
+	case win32.WM_USER + 1:
+		lParamUint := uint32(lParam)
+		switch lParamUint {
+		case win32.WM_LBUTTONUP:
+			toggleBlankScreen(hwnd)
+		case win32.WM_RBUTTONUP:
+			showTrayMenu()
 		}
 	}
 	return win32.DefWindowProc(hwnd, msg, wParam, lParam)
@@ -421,4 +451,35 @@ func fillBlack(hwnd win32.HWND) {
 	defer win32.DeleteObject(win32.HGDIOBJ(brush))
 
 	win32.FillRect(hdc, &rect, brush)
+}
+
+func showTrayMenu() {
+	hMenu, _ := win32.CreatePopupMenu()
+
+	closeText := "Close"
+	closeUTF16, _ := syscall.UTF16FromString(closeText)
+
+	menuItemClose := win32.MENUITEMINFO{CbSize: uint32(unsafe.Sizeof(win32.MENUITEMINFO{}))}
+	menuItemClose.FMask = win32.MIIM_STRING | win32.MIIM_ID | win32.MIIM_STATE
+	menuItemClose.FType = win32.MFT_STRING
+	menuItemClose.FState = win32.MFS_ENABLED
+	menuItemClose.WID = 1002
+	if len(closeUTF16) > 0 {
+		menuItemClose.DwTypeData = &closeUTF16[0]
+	}
+	win32.InsertMenuItem(hMenu, 0, win32.TRUE, &menuItemClose)
+
+	var pt win32.POINT
+	win32.GetCursorPos(&pt)
+	win32.SetForegroundWindow(hwndMain)
+	win32.TrackPopupMenu(hMenu, win32.TPM_RIGHTBUTTON, int32(pt.X), int32(pt.Y), 0, hwndMain, nil)
+}
+
+func closeApp() {
+	var nidDelete win32.NOTIFYICONDATA
+	nidDelete.CbSize = uint32(unsafe.Sizeof(nidDelete))
+	nidDelete.UID = 1
+	nidDelete.HWnd = hwndMain
+	win32.Shell_NotifyIcon(win32.NOTIFY_ICON_MESSAGE(win32.NIM_DELETE), &nidDelete)
+	win32.PostMessage(hwndMain, win32.WM_DESTROY, 0, 0)
 }
